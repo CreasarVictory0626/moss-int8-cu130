@@ -1,25 +1,66 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Container entrypoint for public-safe MOSS-Image INT8 ConvRot (cu130 + optional Tailscale).
-# Pass TS_AUTH_KEY (ephemeral, single-use!) as an env var at runtime for private passwordless Gradio.
-# If TS_AUTH_KEY is omitted, falls back to Gradio share=True with mandatory strong random password.
+# Parallelized fast-boot entrypoint for MOSS-Image-SFT INT8 ConvRot (cu130 + ComfyUI + Tailscale).
+# Runs Tailscale connect, 3-file concurrent HF download, and ComfyUI startup IN PARALLEL!
 
 WORK_ROOT="${MOSS_WORK_ROOT:-/workspace/moss_int8}"
 COMFY_DIR="${WORK_ROOT}/ComfyUI"
+export PYTHONUNBUFFERED=1
 export HF_XET_HIGH_PERFORMANCE=1
-export PATH="${WORK_ROOT}/venv/bin:${PATH}"
-mkdir -p "${WORK_ROOT}/pids"
+export TRITON_CACHE_DIR="${WORK_ROOT}/triton_cache"
+mkdir -p "${WORK_ROOT}/pids" "${TRITON_CACHE_DIR}" \
+         "${COMFY_DIR}/models/diffusion_models" \
+         "${COMFY_DIR}/models/text_encoders" \
+         "${COMFY_DIR}/models/vae"
 
-# 1. Start SSH if configured by Clore platform / authorized_keys exists
-if [[ -f /root/.ssh/authorized_keys ]] && command -v sshd >/dev/null 2>&1; then
-  mkdir -p /run/sshd
-  sshd || true
+T_BOOT=$(date +%s)
+
+# 1. Start Tailscale in background (parallel with downloads & ComfyUI boot!)
+TS_IP_FILE="${WORK_ROOT}/ts_ip.txt"
+rm -f "${TS_IP_FILE}"
+if [[ -n "${TS_AUTH_KEY:-}" ]]; then
+  echo "[Boot+0s] Starting userspace Tailscale in parallel..."
+  (
+    mkdir -p /tmp/tailscale
+    setsid tailscaled --tun=userspace-networking --state=/tmp/tailscale/tailscaled.state \
+      --socket=/tmp/tailscaled.sock --socks5-server=127.0.0.1:1055 >/dev/null 2>&1 < /dev/null &
+    echo $! > "${WORK_ROOT}/pids/tailscaled.pid"
+    for _ in $(seq 1 30); do
+      [[ -S /tmp/tailscaled.sock ]] && break
+      sleep 0.2
+    done
+    tailscale --socket=/tmp/tailscaled.sock up --authkey="${TS_AUTH_KEY}" \
+      --hostname="${TAILSCALE_HOSTNAME:-clore-moss}" --accept-dns=false
+    tailscale --socket=/tmp/tailscaled.sock ip -4 | head -n1 > "${TS_IP_FILE}"
+    echo "[Net] Tailscale LIVE -> http://$(cat "${TS_IP_FILE}"):7860 (private, NO public share, NO auth)"
+  ) &
+  TS_BG_PID=$!
+else
+  TS_BG_PID=""
 fi
 
-# 2. Download INT8 ConvRot weights (14.35 GiB) if not already present
-python - <<'PY'
+# 2. Pre-launch ComfyUI worker(s) in parallel while weights are still downloading!
+N_GPU=$(python3 -c "import torch; print(torch.cuda.device_count())")
+ENDPOINTS=""
+for idx in $(seq 0 $((N_GPU - 1))); do
+  PORT=$((8188 + idx))
+  mkdir -p "${WORK_ROOT}/out_gpu${idx}" "${WORK_ROOT}/tmp_gpu${idx}"
+  CUDA_VISIBLE_DEVICES="${idx}" setsid python3 "${COMFY_DIR}/main.py" \
+    --listen 127.0.0.1 --port "${PORT}" --disable-auto-launch \
+    --output-directory "${WORK_ROOT}/out_gpu${idx}" \
+    --temp-directory "${WORK_ROOT}/tmp_gpu${idx}" \
+    > "${WORK_ROOT}/comfy_gpu${idx}.log" 2>&1 < /dev/null &
+  echo $! > "${WORK_ROOT}/pids/comfy_${idx}.pid"
+  [[ -n "${ENDPOINTS}" ]] && ENDPOINTS="${ENDPOINTS},"
+  ENDPOINTS="${ENDPOINTS}gpu${idx}=http://127.0.0.1:${PORT}"
+done
+echo "[Boot] Started ${N_GPU} ComfyUI worker(s) in background while downloading weights..."
+
+# 3. Download all 3 INT8 ConvRot weight files CONCURRENTLY (saturates full host bandwidth!)
+python3 - <<'PY'
 import os, shutil, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 
@@ -33,71 +74,68 @@ tmp_vae = work / "hf_vae"
 for d in (diff_dir, clip_dir, vae_dir, tmp_te, tmp_vae):
     d.mkdir(parents=True, exist_ok=True)
 
+token = os.environ.get("HF_TOKEN", "").strip() or None
 t0 = time.time()
-if not (diff_dir / "moss_image_sft_8stepdmd_int8_convrot.safetensors").is_file():
-    hf_hub_download("Spectrallic/MOSS-Image-SFT-8step-DMD-int8-convrot",
-                    "moss_image_sft_8stepdmd_int8_convrot.safetensors", local_dir=str(diff_dir))
-if not (clip_dir / "qwen3.5_9b_int8_convrot.safetensors").is_file():
-    p = hf_hub_download("Comfy-Org/MOSS-Image",
-                        "text_encoders/qwen3.5_9b_int8_convrot.safetensors", local_dir=str(tmp_te))
-    shutil.move(p, str(clip_dir / "qwen3.5_9b_int8_convrot.safetensors"))
-if not (vae_dir / "flux2-vae_small.safetensors").is_file():
-    p = hf_hub_download("Comfy-Org/MOSS-Image",
-                        "vae/flux2-vae_small.safetensors", local_dir=str(tmp_vae))
-    shutil.move(p, str(vae_dir / "flux2-vae_small.safetensors"))
+
+def dl_diff():
+    dst = diff_dir / "moss_image_sft_8stepdmd_int8_convrot.safetensors"
+    if not dst.is_file():
+        hf_hub_download("Spectrallic/MOSS-Image-SFT-8step-DMD-int8-convrot", dst.name, local_dir=str(diff_dir), token=token)
+    return f"diff={dst.stat().st_size/1024**3:.2f}GiB"
+
+def dl_clip():
+    dst = clip_dir / "qwen3.5_9b_int8_convrot.safetensors"
+    if not dst.is_file():
+        p = hf_hub_download("Comfy-Org/MOSS-Image", f"text_encoders/{dst.name}", local_dir=str(tmp_te), token=token)
+        shutil.move(p, str(dst))
+    return f"clip={dst.stat().st_size/1024**3:.2f}GiB"
+
+def dl_vae():
+    dst = vae_dir / "flux2-vae_small.safetensors"
+    if not dst.is_file():
+        p = hf_hub_download("Comfy-Org/MOSS-Image", f"vae/{dst.name}", local_dir=str(tmp_vae), token=token)
+        shutil.move(p, str(dst))
+    return f"vae={dst.stat().st_size/1024**3:.2f}GiB"
+
+with ThreadPoolExecutor(max_workers=3) as ex:
+    futs = [ex.submit(dl_diff), ex.submit(dl_clip), ex.submit(dl_vae)]
+    summary = [f.result() for f in futs]
+
 shutil.rmtree(tmp_te, ignore_errors=True)
 shutil.rmtree(tmp_vae, ignore_errors=True)
-print(f"[Weights] Ready in {time.time()-t0:.1f}s", flush=True)
+print(f"[Weights] Concurrent download ready in {time.time()-t0:.1f}s ({', '.join(summary)})", flush=True)
 PY
 
-# 3. Tailscale private mode vs Gradio share mode
-if [[ -n "${TS_AUTH_KEY:-}" ]]; then
-  echo "[Net] Starting userspace Tailscale (ephemeral, /tmp/tailscale only)..."
-  mkdir -p /tmp/tailscale
-  setsid tailscaled --tun=userspace-networking --state=/tmp/tailscale/tailscaled.state \
-    --socket=/tmp/tailscaled.sock --socks5-server=127.0.0.1:1055 >/dev/null 2>&1 < /dev/null &
-  echo $! > "${WORK_ROOT}/pids/tailscaled.pid"
-  sleep 2
-  tailscale --socket=/tmp/tailscaled.sock up --authkey="${TS_AUTH_KEY}" \
-    --hostname="${TAILSCALE_HOSTNAME:-clore-moss}" --accept-dns=false
-  TS_IP="$(tailscale --socket=/tmp/tailscaled.sock ip -4 | head -n1)"
-  echo "[Net] Tailscale LIVE -> http://${TS_IP}:7860 (private, NO public share, NO auth needed)"
+# 4. Ensure Tailscale finished (usually long done before weights finish!)
+if [[ -n "${TS_BG_PID}" ]]; then
+  wait "${TS_BG_PID}"
   export MOSS_SHARE=0
   export MOSS_API_TOKEN=""
-  export MOSS_TAILSCALE_IP="${TS_IP}"
+  export MOSS_TAILSCALE_IP="$(cat "${TS_IP_FILE}")"
 else
-  echo "[Net] No TS_AUTH_KEY provided -> Gradio share=True WITH strong password"
+  echo "[Net] No TS_AUTH_KEY -> Gradio share=True WITH strong random password"
   export MOSS_SHARE=1
   if [[ -z "${MOSS_API_TOKEN:-}" ]]; then
-    MOSS_API_TOKEN="$(python -c 'import secrets,string;a=string.ascii_letters+string.digits;print("".join(secrets.choice(a) for _ in range(18)))')"
+    MOSS_API_TOKEN="$(python3 -c 'import secrets,string;a=string.ascii_letters+string.digits;print("".join(secrets.choice(a) for _ in range(18)))')"
     export MOSS_API_TOKEN
     echo "[Auth] Generated Gradio user=moss pass=${MOSS_API_TOKEN}"
   fi
 fi
 
-# 4. Launch one ComfyUI worker per visible GPU
-N_GPU=$(python -c "import torch; print(torch.cuda.device_count())")
-ENDPOINTS=""
+# 5. Verify ComfyUI worker(s) are responsive (normally already UP by now -> 0s wait!)
 for idx in $(seq 0 $((N_GPU - 1))); do
   PORT=$((8188 + idx))
-  mkdir -p "${WORK_ROOT}/out_gpu${idx}" "${WORK_ROOT}/tmp_gpu${idx}"
-  CUDA_VISIBLE_DEVICES="${idx}" setsid python "${COMFY_DIR}/main.py" \
-    --listen 127.0.0.1 --port "${PORT}" --disable-auto-launch \
-    --output-directory "${WORK_ROOT}/out_gpu${idx}" \
-    --temp-directory "${WORK_ROOT}/tmp_gpu${idx}" \
-    > "${WORK_ROOT}/comfy_gpu${idx}.log" 2>&1 < /dev/null &
-  echo $! > "${WORK_ROOT}/pids/comfy_${idx}.pid"
   for _ in $(seq 1 180); do
     if curl -sf "http://127.0.0.1:${PORT}/api/system_stats" >/dev/null 2>&1 || curl -sf "http://127.0.0.1:${PORT}/system_stats" >/dev/null 2>&1; then
-      echo "[ComfyUI] GPU${idx} UP @ 127.0.0.1:${PORT}"
+      echo "[ComfyUI] GPU${idx} READY @ 127.0.0.1:${PORT}"
       break
     fi
-    sleep 1
+    sleep 0.5
   done
-  [[ -n "${ENDPOINTS}" ]] && ENDPOINTS="${ENDPOINTS},"
-  ENDPOINTS="${ENDPOINTS}gpu${idx}=http://127.0.0.1:${PORT}"
 done
 
+echo "[Boot] Total pre-launch elapsed: $(($(date +%s) - T_BOOT))s — launching Gradio with async warmup..."
 export COMFY_ENDPOINTS="${ENDPOINTS}"
 export MOSS_WORK_ROOT="${WORK_ROOT}"
-exec python -u "${WORK_ROOT}/kit/gradio_hub.py"
+export MOSS_ASYNC_WARMUP="${MOSS_ASYNC_WARMUP:-1}"
+exec python3 -u "${WORK_ROOT}/kit/gradio_hub.py"

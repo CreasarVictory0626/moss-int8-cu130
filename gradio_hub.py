@@ -141,8 +141,7 @@ def main():
         finally:
             pool.put(w)
 
-    # Parallel 2-image live benchmark
-    if os.environ.get("MOSS_SKIP_BENCH", "0") != "1":
+    def _run_bench():
         t0 = time.time()
         res = []
         p_test = "editorial portrait of a white ceramic vase with eucalyptus on warm stone, soft natural morning light, 35mm grain"
@@ -162,6 +161,10 @@ def main():
         bench = {"workers": [w["id"] for w in healthy], "wall_sec": round(time.time() - t0, 2), "results": res}
         print(f"[Bench Parallel] {json.dumps(bench, ensure_ascii=False)}", flush=True)
         (WORK_ROOT / "cluster_bench.json").write_text(json.dumps(bench, indent=2))
+
+    async_warmup = os.environ.get("MOSS_ASYNC_WARMUP", "0") == "1"
+    if os.environ.get("MOSS_SKIP_BENCH", "0") != "1" and not async_warmup:
+        _run_bench()
 
     counter = {"n": 0}
     lock = threading.Lock()
@@ -240,6 +243,10 @@ def main():
     (WORK_ROOT / "live_info.json").write_text(json.dumps(live, indent=2))
     print("=== CLUSTER GRADIO LIVE ===", flush=True)
     print(json.dumps(live, indent=2), flush=True)
+
+    if os.environ.get("MOSS_SKIP_BENCH", "0") != "1" and async_warmup:
+        print("[Hub] Starting background warmup so endpoint is reachable immediately...", flush=True)
+        threading.Thread(target=_run_bench, daemon=True).start()
 
     while True:
         time.sleep(60)

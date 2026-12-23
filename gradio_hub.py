@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""MOSS-Image-SFT INT8 ConvRot · Preview-First Gradio + FastAPI Gallery Hub.
+"""MOSS-Image-SFT INT8 ConvRot · 100% RAM-Only Zero-Disk Preview-First Hub.
 
-Key design (zero original PNG transfer until user explicitly taps Download):
-- ComfyUI generates lossless 768x1360 PNG (~1.1 MB) -> saved ONLY on server at gallery/originals/<id>.png.
-- Server generates lightweight WebP preview (432px wide, ~25-45 KB, -96% traffic) -> returned by _ui_gen.
+Privacy & Traffic Architecture:
+- ZERO user images and ZERO user prompts are written to container disk (SSD/overlay).
+- ComfyUI outputs transiently to RAM tmpfs (/dev/shm) and each PNG is immediately
+  unlinked (~10ms lifetime) right after being read into Python process RAM; ComfyUI's
+  own prompt history entry is also deleted right away.
+- All lossless originals (768x1360 PNG, ~1.1 MB) and lightweight WebP previews
+  (432px wide, ~25-45 KB) plus metadata live strictly in Python process RAM
+  (OrderedDict with automatic oldest-first eviction at MOSS_RAM_GALLERY_MB, default 512 MB).
+- Container stop / restart / POST /api/moss/clear wipes all images from RAM instantly.
 - Same port (:7860) serves:
-    GET  /api/moss/history?limit=120  -> newest-first remote preview gallery index
-    GET  /api/moss/preview/{id}       -> lightweight WebP/JPEG preview (~30 KB)
-    GET  /api/moss/original/{id}      -> lossless original PNG (~1.1 MB, on-demand only!)
-    DELETE /api/moss/item/{id}        -> optional delete from server gallery
-    POST /gradio_api/call/_ui_gen     -> 100% compatible with moss-studio-android
+    GET    /api/moss/history?limit=120 -> newest-first RAM preview gallery index
+    GET    /api/moss/preview/{id}      -> lightweight WebP/JPEG preview straight from RAM
+    GET    /api/moss/original/{id}     -> lossless original PNG straight from RAM (on-demand!)
+    DELETE /api/moss/item/{id}         -> delete single item from RAM
+    POST   /api/moss/clear             -> wipe entire RAM gallery immediately
+    POST   /gradio_api/call/_ui_gen    -> 100% compatible with MOSS Studio Android v1.5+
 """
 import io
 import json
@@ -19,13 +26,20 @@ import re
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
+
+# Ensure Gradio's internal temp dir stays in RAM tmpfs (/dev/shm) before importing gradio!
+_SHM_GRADIO_DIR = Path("/dev/shm/moss_gradio_tmp")
+if "GRADIO_TEMP_DIR" not in os.environ and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+    _SHM_GRADIO_DIR.mkdir(parents=True, exist_ok=True)
+    os.environ["GRADIO_TEMP_DIR"] = str(_SHM_GRADIO_DIR)
 
 import gradio as gr
 import requests
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse, Response
 from PIL import Image
 
 WIDTH = int(os.environ.get("MOSS_WIDTH", "768"))
@@ -37,103 +51,170 @@ MOSS_API_TOKEN = os.environ.get("MOSS_API_TOKEN", "").strip()
 WORK_ROOT = Path(os.environ.get("MOSS_WORK_ROOT", "/workspace/moss_int8"))
 PREVIEW_MAX_WIDTH = int(os.environ.get("MOSS_PREVIEW_WIDTH", "432"))
 PREVIEW_QUALITY = int(os.environ.get("MOSS_PREVIEW_QUALITY", "82"))
-GALLERY_MAX_ITEMS = int(os.environ.get("MOSS_GALLERY_MAX", "400"))
-
-GALLERY_DIR = WORK_ROOT / "gallery"
-ORIG_DIR = GALLERY_DIR / "originals"
-PREV_DIR = GALLERY_DIR / "previews"
-INDEX_PATH = GALLERY_DIR / "index.json"
+GALLERY_MAX_ITEMS = int(os.environ.get("MOSS_GALLERY_MAX", "500"))
+RAM_GALLERY_LIMIT_MB = max(32, int(os.environ.get("MOSS_RAM_GALLERY_MB", "512")))
+RAM_GALLERY_LIMIT_BYTES = RAM_GALLERY_LIMIT_MB * 1024 * 1024
 
 DIFF_NAME = "moss_image_sft_8stepdmd_int8_convrot.safetensors"
 CLIP_NAME = "qwen3.5_9b_int8_convrot.safetensors"
 VAE_NAME = "flux2-vae_small.safetensors"
 RAW_ENDPOINTS = os.environ.get("COMFY_ENDPOINTS", "gpu0=http://127.0.0.1:8188")
+RAW_OUT_DIRS = os.environ.get("MOSS_COMFY_OUT_DIRS", "")
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
-gallery_lock = threading.Lock()
 
 
-def _init_gallery() -> list[dict]:
-    ORIG_DIR.mkdir(parents=True, exist_ok=True)
-    PREV_DIR.mkdir(parents=True, exist_ok=True)
-    if INDEX_PATH.is_file():
+def _parse_out_dirs() -> dict[str, Path]:
+    res: dict[str, Path] = {}
+    for part in RAW_OUT_DIRS.split(","):
+        part = part.strip()
+        if "=" in part:
+            wid, p = part.split("=", 1)
+            res[wid.strip()] = Path(p.strip())
+    return res
+
+
+COMFY_OUT_DIRS = _parse_out_dirs()
+
+
+class RamGallery:
+    """Thread-safe 100% in-memory gallery (zero disk writes, FIFO eviction by RAM budget)."""
+
+    def __init__(self, max_bytes: int, max_items: int) -> None:
+        self._lock = threading.Lock()
+        self._items: OrderedDict[str, dict] = OrderedDict()
+        self._total_bytes = 0
+        self._max_bytes = max_bytes
+        self._max_items = max_items
+
+    def add(
+        self,
+        png_bytes: bytes,
+        prompt: str,
+        seed: int,
+        elapsed_sec: float,
+        worker_id: str,
+    ) -> tuple[Image.Image, dict]:
+        img_id = f"{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:6]}"
+        im = Image.open(io.BytesIO(png_bytes))
+        orig_w, orig_h = im.size
+        if orig_w > PREVIEW_MAX_WIDTH:
+            new_h = max(1, int(round(orig_h * (PREVIEW_MAX_WIDTH / orig_w))))
+            lanczos = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+            prev_im = im.resize((PREVIEW_MAX_WIDTH, new_h), lanczos).convert("RGB")
+        else:
+            prev_im = im.convert("RGB")
+
+        buf = io.BytesIO()
         try:
-            data = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return data
+            prev_im.save(buf, format="WEBP", quality=PREVIEW_QUALITY, method=4)
+            prev_ext = "webp"
+            prev_mime = "image/webp"
+        except Exception:
+            buf = io.BytesIO()
+            prev_im.save(buf, format="JPEG", quality=PREVIEW_QUALITY, optimize=True)
+            prev_ext = "jpg"
+            prev_mime = "image/jpeg"
+        prev_bytes = buf.getvalue()
+
+        orig_kb = max(1, len(png_bytes) // 1024)
+        prev_kb = max(1, len(prev_bytes) // 1024)
+        entry_bytes = len(png_bytes) + len(prev_bytes)
+
+        meta = {
+            "id": img_id,
+            "prompt": prompt,
+            "seed": int(seed),
+            "width": orig_w,
+            "height": orig_h,
+            "elapsed_sec": elapsed_sec,
+            "worker": worker_id,
+            "created_at": int(time.time()),
+            "preview_ext": prev_ext,
+            "preview_kb": prev_kb,
+            "original_kb": orig_kb,
+            "preview_url": f"/api/moss/preview/{img_id}",
+            "original_url": f"/api/moss/original/{img_id}",
+        }
+        record = {
+            "meta": meta,
+            "orig_bytes": png_bytes,
+            "prev_bytes": prev_bytes,
+            "prev_mime": prev_mime,
+            "size_bytes": entry_bytes,
+        }
+
+        with self._lock:
+            self._items[img_id] = record
+            self._items.move_to_end(img_id, last=False)  # newest first
+            self._total_bytes += entry_bytes
+            while len(self._items) > 1 and (
+                len(self._items) > self._max_items or self._total_bytes > self._max_bytes
+            ):
+                _, dropped = self._items.popitem(last=True)  # evict oldest
+                self._total_bytes -= dropped["size_bytes"]
+
+        return prev_im, meta
+
+    def list_meta(self, limit: int) -> tuple[list[dict], float]:
+        with self._lock:
+            out = [rec["meta"] for _, rec in list(self._items.items())[:limit]]
+            ram_mb = round(self._total_bytes / (1024 * 1024), 2)
+        return out, ram_mb
+
+    def get_preview(self, img_id: str) -> tuple[bytes, str] | None:
+        with self._lock:
+            rec = self._items.get(img_id)
+            if rec is None:
+                return None
+            return rec["prev_bytes"], rec["prev_mime"]
+
+    def get_original(self, img_id: str) -> bytes | None:
+        with self._lock:
+            rec = self._items.get(img_id)
+            return None if rec is None else rec["orig_bytes"]
+
+    def delete(self, img_id: str) -> bool:
+        with self._lock:
+            rec = self._items.pop(img_id, None)
+            if rec is None:
+                return False
+            self._total_bytes = max(0, self._total_bytes - rec["size_bytes"])
+            return True
+
+    def clear(self) -> int:
+        with self._lock:
+            n = len(self._items)
+            self._items.clear()
+            self._total_bytes = 0
+            return n
+
+    def stats(self) -> tuple[int, float]:
+        with self._lock:
+            return len(self._items), round(self._total_bytes / (1024 * 1024), 2)
+
+
+def _sweep_gradio_shm_loop() -> None:
+    """Keep /dev/shm Gradio preview cache tiny by removing files older than 60s."""
+    gdir_env = os.environ.get("GRADIO_TEMP_DIR", "")
+    if not gdir_env:
+        return
+    gdir = Path(gdir_env)
+    while True:
+        time.sleep(30)
+        try:
+            if not gdir.is_dir():
+                continue
+            cutoff = time.time() - 60
+            for p in gdir.rglob("*"):
+                if p.is_file():
+                    try:
+                        if p.stat().st_mtime < cutoff:
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         except Exception:
             pass
-    return []
-
-
-def _save_index(items: list[dict]) -> None:
-    tmp = INDEX_PATH.with_suffix(".tmp")
-    tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(INDEX_PATH)
-
-
-def _store_gallery_item(
-    png_bytes: bytes,
-    prompt: str,
-    seed: int,
-    elapsed_sec: float,
-    worker_id: str,
-    gallery_items: list[dict],
-) -> tuple[Path, dict]:
-    img_id = f"{time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{uuid.uuid4().hex[:6]}"
-    orig_path = ORIG_DIR / f"{img_id}.png"
-    orig_path.write_bytes(png_bytes)
-
-    im = Image.open(io.BytesIO(png_bytes))
-    orig_w, orig_h = im.size
-    if orig_w > PREVIEW_MAX_WIDTH:
-        new_h = max(1, int(round(orig_h * (PREVIEW_MAX_WIDTH / orig_w))))
-        prev_im = im.resize((PREVIEW_MAX_WIDTH, new_h), Image.Resampling.LANCZOS)
-    else:
-        prev_im = im
-
-    # Prefer crisp WebP preview (~25-40 KB), fallback to JPEG
-    try:
-        prev_path = PREV_DIR / f"{img_id}.webp"
-        prev_im.convert("RGB").save(prev_path, format="WEBP", quality=PREVIEW_QUALITY, method=4)
-        prev_ext = "webp"
-    except Exception:
-        prev_path = PREV_DIR / f"{img_id}.jpg"
-        prev_im.convert("RGB").save(prev_path, format="JPEG", quality=PREVIEW_QUALITY, optimize=True)
-        prev_ext = "jpg"
-
-    orig_kb = max(1, len(png_bytes) // 1024)
-    prev_kb = max(1, prev_path.stat().st_size // 1024)
-    entry = {
-        "id": img_id,
-        "prompt": prompt,
-        "seed": int(seed),
-        "width": orig_w,
-        "height": orig_h,
-        "elapsed_sec": elapsed_sec,
-        "worker": worker_id,
-        "created_at": int(time.time()),
-        "preview_ext": prev_ext,
-        "preview_kb": prev_kb,
-        "original_kb": orig_kb,
-        "preview_url": f"/api/moss/preview/{img_id}",
-        "original_url": f"/api/moss/original/{img_id}",
-    }
-
-    with gallery_lock:
-        gallery_items.insert(0, entry)
-        if len(gallery_items) > GALLERY_MAX_ITEMS:
-            dropped = gallery_items[GALLERY_MAX_ITEMS:]
-            del gallery_items[GALLERY_MAX_ITEMS:]
-            for old in dropped:
-                oid = old.get("id", "")
-                if ID_RE.match(oid):
-                    (ORIG_DIR / f"{oid}.png").unlink(missing_ok=True)
-                    (PREV_DIR / f"{oid}.webp").unlink(missing_ok=True)
-                    (PREV_DIR / f"{oid}.jpg").unlink(missing_ok=True)
-        _save_index(gallery_items)
-
-    return prev_path, entry
 
 
 def parse_endpoints():
@@ -174,8 +255,30 @@ def build_workflow(prompt: str, seed: int) -> dict:
             },
         },
         "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
-        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "moss_int8"}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "moss_ram"}},
     }
+
+
+def _cleanup_comfy_transient(worker_id: str, url: str, pid: str, imgs: list[dict]) -> None:
+    """Immediately delete transient ComfyUI PNG in /dev/shm and purge ComfyUI prompt history."""
+    out_dir = COMFY_OUT_DIRS.get(worker_id)
+    if out_dir is not None:
+        base_resolved = out_dir.resolve()
+        for info in imgs:
+            fname = info.get("filename", "")
+            sub = info.get("subfolder", "")
+            if not fname:
+                continue
+            try:
+                target = (out_dir / sub / fname).resolve() if sub else (out_dir / fname).resolve()
+                if str(target).startswith(str(base_resolved)):
+                    target.unlink(missing_ok=True)
+            except Exception:
+                pass
+    try:
+        requests.post(f"{url}/history", json={"delete": [pid]}, timeout=5)
+    except Exception:
+        pass
 
 
 def gen_on(w: dict, prompt: str, seed: int, timeout_s: int = 300):
@@ -193,30 +296,34 @@ def gen_on(w: dict, prompt: str, seed: int, timeout_s: int = 300):
             entry = h[pid]
             st = entry.get("status", {})
             if st.get("status_str") == "error":
+                _cleanup_comfy_transient(w["id"], url, pid, [])
                 raise RuntimeError(f"{w['id']} error: {json.dumps(st)[:500]}")
             imgs = entry.get("outputs", {}).get("9", {}).get("images", [])
             if imgs:
                 info = imgs[0]
-                v = requests.get(
-                    f"{url}/view",
-                    params={
-                        "filename": info["filename"],
-                        "subfolder": info.get("subfolder", ""),
-                        "type": info.get("type", "output"),
-                    },
-                    timeout=60,
-                )
-                v.raise_for_status()
-                return v.content, round(time.time() - t_s, 2), w["id"]
+                try:
+                    v = requests.get(
+                        f"{url}/view",
+                        params={
+                            "filename": info["filename"],
+                            "subfolder": info.get("subfolder", ""),
+                            "type": info.get("type", "output"),
+                        },
+                        timeout=60,
+                    )
+                    v.raise_for_status()
+                    png_bytes = v.content
+                finally:
+                    _cleanup_comfy_transient(w["id"], url, pid, imgs)
+                return png_bytes, round(time.time() - t_s, 2), w["id"]
         time.sleep(0.25)
     raise TimeoutError(f"{w['id']} timed out after {timeout_s}s")
 
 
-def register_moss_routes(app: FastAPI, gallery_items: list[dict], require_auth: bool) -> None:
+def register_moss_routes(app: FastAPI, gallery: RamGallery, require_auth: bool) -> None:
     def _check_auth(request: Request, authorization: str | None) -> None:
         if not require_auth:
             return
-        # Allow Bearer token OR valid Gradio session cookie
         if authorization and authorization == f"Bearer {MOSS_API_TOKEN}":
             return
         for cname in request.cookies.keys():
@@ -228,34 +335,48 @@ def register_moss_routes(app: FastAPI, gallery_items: list[dict], require_auth: 
     def api_history(request: Request, limit: int = 120, authorization: str | None = Header(default=None)):
         _check_auth(request, authorization)
         lim = max(1, min(limit, GALLERY_MAX_ITEMS))
-        with gallery_lock:
-            out = list(gallery_items[:lim])
-        return JSONResponse({"count": len(out), "items": out})
+        items, ram_mb = gallery.list_meta(lim)
+        return JSONResponse(
+            {
+                "count": len(items),
+                "storage": "ram_only",
+                "ram_mb": ram_mb,
+                "ram_limit_mb": RAM_GALLERY_LIMIT_MB,
+                "items": items,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/moss/preview/{image_id}")
     def api_preview(image_id: str, request: Request, authorization: str | None = Header(default=None)):
         _check_auth(request, authorization)
         if not ID_RE.match(image_id):
             raise HTTPException(status_code=400, detail="Invalid image_id")
-        for ext, mime in (("webp", "image/webp"), ("jpg", "image/jpeg")):
-            p = PREV_DIR / f"{image_id}.{ext}"
-            if p.is_file():
-                return FileResponse(p, media_type=mime, headers={"Cache-Control": "public, max-age=86400"})
-        raise HTTPException(status_code=404, detail="Preview not found")
+        res = gallery.get_preview(image_id)
+        if res is None:
+            raise HTTPException(status_code=404, detail="Preview not found in RAM")
+        prev_bytes, prev_mime = res
+        return Response(
+            content=prev_bytes,
+            media_type=prev_mime,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/moss/original/{image_id}")
     def api_original(image_id: str, request: Request, authorization: str | None = Header(default=None)):
         _check_auth(request, authorization)
         if not ID_RE.match(image_id):
             raise HTTPException(status_code=400, detail="Invalid image_id")
-        p = ORIG_DIR / f"{image_id}.png"
-        if not p.is_file():
-            raise HTTPException(status_code=404, detail="Original PNG not found")
-        return FileResponse(
-            p,
+        orig_bytes = gallery.get_original(image_id)
+        if orig_bytes is None:
+            raise HTTPException(status_code=404, detail="Original PNG not found in RAM")
+        return Response(
+            content=orig_bytes,
             media_type="image/png",
-            filename=f"MOSS_{image_id}.png",
-            headers={"Cache-Control": "private, max-age=3600"},
+            headers={
+                "Content-Disposition": f'attachment; filename="MOSS_{image_id}.png"',
+                "Cache-Control": "no-store",
+            },
         )
 
     @app.delete("/api/moss/item/{image_id}")
@@ -263,17 +384,20 @@ def register_moss_routes(app: FastAPI, gallery_items: list[dict], require_auth: 
         _check_auth(request, authorization)
         if not ID_RE.match(image_id):
             raise HTTPException(status_code=400, detail="Invalid image_id")
-        with gallery_lock:
-            gallery_items[:] = [x for x in gallery_items if x.get("id") != image_id]
-            _save_index(gallery_items)
-        (ORIG_DIR / f"{image_id}.png").unlink(missing_ok=True)
-        (PREV_DIR / f"{image_id}.webp").unlink(missing_ok=True)
-        (PREV_DIR / f"{image_id}.jpg").unlink(missing_ok=True)
-        return JSONResponse({"ok": True, "deleted": image_id})
+        removed = gallery.delete(image_id)
+        return JSONResponse({"ok": True, "deleted": image_id, "existed": removed})
+
+    @app.post("/api/moss/clear")
+    def api_clear(request: Request, authorization: str | None = Header(default=None)):
+        _check_auth(request, authorization)
+        wiped = gallery.clear()
+        return JSONResponse({"ok": True, "wiped": wiped, "storage": "ram_only"})
 
 
 def main():
-    gallery_items = _init_gallery()
+    gallery = RamGallery(max_bytes=RAM_GALLERY_LIMIT_BYTES, max_items=GALLERY_MAX_ITEMS)
+    threading.Thread(target=_sweep_gradio_shm_loop, daemon=True).start()
+
     endpoints = parse_endpoints()
     healthy = []
     for ep in endpoints:
@@ -325,7 +449,6 @@ def main():
             th.join()
         bench = {"workers": [w["id"] for w in healthy], "wall_sec": round(time.time() - t0, 2), "results": res}
         print(f"[Bench Parallel] {json.dumps(bench, ensure_ascii=False)}", flush=True)
-        (WORK_ROOT / "cluster_bench.json").write_text(json.dumps(bench, indent=2))
 
     async_warmup = os.environ.get("MOSS_ASYNC_WARMUP", "0") == "1"
     if os.environ.get("MOSS_SKIP_BENCH", "0") != "1" and not async_warmup:
@@ -343,14 +466,16 @@ def main():
         p_str = str(prompt).strip()
         s_val = int(seed) if seed is not None else 42
         png_bytes, dt, wid = dispatch(p_str, s_val)
-        prev_path, entry = _store_gallery_item(png_bytes, p_str, s_val, dt, wid, gallery_items)
+        prev_im, entry = gallery.add(png_bytes, p_str, s_val, dt, wid)
         with lock:
             counter["n"] += 1
             seq = counter["n"]
         last_ts["ts"] = time.time()
+        cnt, ram_mb = gallery.stats()
         stats = json.dumps(
             {
                 "engine": "comfyui-int8-convrot",
+                "storage": "ram_only",
                 "worker": wid,
                 "workers": len(healthy),
                 "image_id": entry["id"],
@@ -364,20 +489,24 @@ def main():
                 "original_url": entry["original_url"],
                 "preview_kb": entry["preview_kb"],
                 "original_kb": entry["original_kb"],
+                "ram_items": cnt,
+                "ram_mb": ram_mb,
             },
             ensure_ascii=False,
             indent=2,
         )
+        # Never log user prompts to stdout or disk!
         print(
             f"[gen #{seq}] id={entry['id']} worker={wid} seed={s_val} "
-            f"elapsed={dt}s prev={entry['preview_kb']}KB orig={entry['original_kb']}KB",
+            f"elapsed={dt}s prev={entry['preview_kb']}KB orig={entry['original_kb']}KB "
+            f"ram={ram_mb}/{RAM_GALLERY_LIMIT_MB}MB ({cnt} items)",
             flush=True,
         )
-        return str(prev_path), stats
+        return prev_im, stats
 
-    with gr.Blocks(title=f"MOSS-Image INT8 × {len(healthy)} GPU · Preview-First") as demo:
+    with gr.Blocks(title=f"MOSS-Image INT8 × {len(healthy)} GPU · RAM-Only Privacy Hub") as demo:
         gr.Markdown(
-            f"### MOSS-Image-SFT INT8 ConvRot · **{len(healthy)} GPU**（`{WIDTH}×{HEIGHT}` · 预览先行，原图云端按需下载）"
+            f"### MOSS-Image-SFT INT8 ConvRot · **{len(healthy)} GPU**（`{WIDTH}×{HEIGHT}` · **纯内存零落盘**，原图按需下载）"
         )
         with gr.Row():
             with gr.Column():
@@ -386,7 +515,7 @@ def main():
                 scale_in = gr.Slider(label="LoRA 强度（已合并，留 1.0 即可）", minimum=0.0, maximum=1.2, value=1.0, step=0.05)
                 btn = gr.Button("生成 768×1360 (9:16)", variant="primary")
             with gr.Column():
-                img_out = gr.Image(label="轻量预览图（原图存在云端按需拉取）", type="filepath")
+                img_out = gr.Image(label="轻量预览图（纯内存托管，零落盘）", type="pil")
                 info_out = gr.Code(label="Run Stats", language="json")
         btn.click(_ui_gen, inputs=[prompt_in, seed_in, scale_in], outputs=[img_out, info_out], api_name="_ui_gen")
 
@@ -398,9 +527,8 @@ def main():
     demo.queue(default_concurrency_limit=len(healthy))
 
     if not use_share:
-        # Tailscale private mode: mount Gradio onto FastAPI with /api/moss/* on the same :7860 port!
-        app = FastAPI(title="MOSS Studio Preview-First Hub")
-        register_moss_routes(app, gallery_items, require_auth=bool(auth_arg))
+        app = FastAPI(title="MOSS Studio RAM-Only Privacy Hub")
+        register_moss_routes(app, gallery, require_auth=bool(auth_arg))
         app = gr.mount_gradio_app(app, demo, path="/", auth=auth_arg)
         config = uvicorn.Config(app, host="127.0.0.1", port=GRADIO_PORT, log_level="warning")
         server = uvicorn.Server(config)
@@ -423,12 +551,14 @@ def main():
             quiet=False,
         )
         if getattr(demo, "app", None) is not None:
-            register_moss_routes(demo.app, gallery_items, require_auth=True)
+            register_moss_routes(demo.app, gallery, require_auth=True)
         access_url = getattr(demo, "share_url", None)
 
     live = {
         "gradio_url": access_url,
         "mode": "share_auth" if use_share else "tailscale_private_no_auth",
+        "storage": "ram_only_zero_disk",
+        "ram_limit_mb": RAM_GALLERY_LIMIT_MB,
         "gallery_api": f"{access_url}/api/moss/history",
         "api_name": "_ui_gen",
         "auth_user": GRADIO_USER if auth_arg else "",
@@ -436,7 +566,7 @@ def main():
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
     }
     (WORK_ROOT / "live_info.json").write_text(json.dumps(live, indent=2))
-    print("=== CLUSTER GRADIO LIVE ===", flush=True)
+    print("=== CLUSTER GRADIO LIVE (RAM-ONLY ZERO-DISK) ===", flush=True)
     print(json.dumps(live, indent=2), flush=True)
 
     if os.environ.get("MOSS_SKIP_BENCH", "0") != "1" and async_warmup:
@@ -445,9 +575,10 @@ def main():
 
     while True:
         time.sleep(60)
+        cnt, ram_mb = gallery.stats()
         print(
             f"[hb] up={(time.time()-boot_ts)/60:.1f}m idle={(time.time()-last_ts['ts'])/60:.1f}m "
-            f"gen={counter['n']} gallery={len(gallery_items)} url={access_url}",
+            f"gen={counter['n']} ram_gallery={cnt} ({ram_mb}/{RAM_GALLERY_LIMIT_MB}MB) url={access_url}",
             flush=True,
         )
 

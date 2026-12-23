@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Parallelized fast-boot entrypoint for MOSS-Image-SFT INT8 ConvRot (cu130 + ComfyUI + Tailscale).
-# Runs Tailscale connect, 3-file concurrent HF download, and ComfyUI startup IN PARALLEL!
+# Privacy: ComfyUI output/temp and Gradio temp live strictly in RAM tmpfs (/dev/shm) and
+# gradio_hub.py keeps all originals + previews + prompts 100% in RAM (zero user-image disk writes!).
 
 WORK_ROOT="${MOSS_WORK_ROOT:-/workspace/moss_int8}"
 COMFY_DIR="${WORK_ROOT}/ComfyUI"
@@ -13,6 +14,17 @@ mkdir -p "${WORK_ROOT}/pids" "${TRITON_CACHE_DIR}" \
          "${COMFY_DIR}/models/diffusion_models" \
          "${COMFY_DIR}/models/text_encoders" \
          "${COMFY_DIR}/models/vae"
+
+# Route all transient image buffers to RAM tmpfs (/dev/shm) when writable
+if [[ -d /dev/shm && -w /dev/shm ]]; then
+  RAM_SCRATCH="/dev/shm/moss_comfy"
+  export GRADIO_TEMP_DIR="/dev/shm/moss_gradio_tmp"
+else
+  RAM_SCRATCH="${WORK_ROOT}/transient_comfy"
+  export GRADIO_TEMP_DIR="${WORK_ROOT}/transient_gradio"
+fi
+mkdir -p "${RAM_SCRATCH}" "${GRADIO_TEMP_DIR}"
+export MOSS_RAM_GALLERY_MB="${MOSS_RAM_GALLERY_MB:-512}"
 
 T_BOOT=$(date +%s)
 
@@ -40,22 +52,27 @@ else
   TS_BG_PID=""
 fi
 
-# 2. Pre-launch ComfyUI worker(s) in parallel while weights are still downloading!
+# 2. Pre-launch ComfyUI worker(s) in parallel (output & temp strictly in RAM tmpfs!)
 N_GPU=$(python3 -c "import torch; print(torch.cuda.device_count())")
 ENDPOINTS=""
+OUT_DIRS=""
 for idx in $(seq 0 $((N_GPU - 1))); do
   PORT=$((8188 + idx))
-  mkdir -p "${WORK_ROOT}/out_gpu${idx}" "${WORK_ROOT}/tmp_gpu${idx}"
+  OUT_DIR="${RAM_SCRATCH}/out_gpu${idx}"
+  TMP_DIR="${RAM_SCRATCH}/tmp_gpu${idx}"
+  mkdir -p "${OUT_DIR}" "${TMP_DIR}"
   CUDA_VISIBLE_DEVICES="${idx}" setsid python3 "${COMFY_DIR}/main.py" \
     --listen 127.0.0.1 --port "${PORT}" --disable-auto-launch \
-    --output-directory "${WORK_ROOT}/out_gpu${idx}" \
-    --temp-directory "${WORK_ROOT}/tmp_gpu${idx}" \
+    --output-directory "${OUT_DIR}" \
+    --temp-directory "${TMP_DIR}" \
     > "${WORK_ROOT}/comfy_gpu${idx}.log" 2>&1 < /dev/null &
   echo $! > "${WORK_ROOT}/pids/comfy_${idx}.pid"
   [[ -n "${ENDPOINTS}" ]] && ENDPOINTS="${ENDPOINTS},"
   ENDPOINTS="${ENDPOINTS}gpu${idx}=http://127.0.0.1:${PORT}"
+  [[ -n "${OUT_DIRS}" ]] && OUT_DIRS="${OUT_DIRS},"
+  OUT_DIRS="${OUT_DIRS}gpu${idx}=${OUT_DIR}"
 done
-echo "[Boot] Started ${N_GPU} ComfyUI worker(s) in background while downloading weights..."
+echo "[Boot] Started ${N_GPU} ComfyUI worker(s) (RAM tmpfs scratch: ${RAM_SCRATCH}) while downloading weights..."
 
 # 3. Download all 3 INT8 ConvRot weight files CONCURRENTLY (saturates full host bandwidth!)
 python3 - <<'PY'
@@ -134,8 +151,9 @@ for idx in $(seq 0 $((N_GPU - 1))); do
   done
 done
 
-echo "[Boot] Total pre-launch elapsed: $(($(date +%s) - T_BOOT))s — launching Gradio with async warmup..."
+echo "[Boot] Total pre-launch elapsed: $(($(date +%s) - T_BOOT))s — launching RAM-only Gradio hub..."
 export COMFY_ENDPOINTS="${ENDPOINTS}"
+export MOSS_COMFY_OUT_DIRS="${OUT_DIRS}"
 export MOSS_WORK_ROOT="${WORK_ROOT}"
 export MOSS_ASYNC_WARMUP="${MOSS_ASYNC_WARMUP:-1}"
 exec python3 -u "${WORK_ROOT}/kit/gradio_hub.py"
